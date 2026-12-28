@@ -8,4 +8,5 @@ FetchContent_Declare(raylib URL https://github.com/raysan5/raylib/archive/refs/t
 FetchContent_MakeAvailable(raylib)
 add_library(main SHARED main.cpp)
 target_link_libraries(main raylib)
+target_include_directories(main PRIVATE ${ANDROID_NDK}/sources/android/native_app_glue)
 target_link_options(main PRIVATE -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384)
