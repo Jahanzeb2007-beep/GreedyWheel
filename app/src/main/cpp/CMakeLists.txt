@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(greedywheel C CXX)
 set(CMAKE_CXX_STANDARD 17)
-set(PLATFORM Android)
+set(PLATFORM "Android" CACHE STRING "" FORCE)
 set(BUILD_EXAMPLES OFF)
 include(FetchContent)
 FetchContent_Declare(raylib URL https://github.com/raysan5/raylib/archive/refs/tags/5.5.tar.gz)
