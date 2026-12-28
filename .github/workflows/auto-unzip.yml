@@ -1,0 +1,32 @@
+name: Auto Unzip
+on:
+  push:
+    branches: [main]
+    paths: ['**.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Unzip into place
+        run: |
+          shopt -s nullglob
+          for f in *.zip; do
+            unzip -o "$f" -x '.github/*' '.git/*' || [ $? -eq 11 ]
+            rm "$f"
+          done
+      - name: Commit and start build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet && exit 0
+          git commit -m "Auto unzip"
+          git push
+          gh workflow run build.yml --ref "$GITHUB_REF_NAME" || echo "build.yml not found"
