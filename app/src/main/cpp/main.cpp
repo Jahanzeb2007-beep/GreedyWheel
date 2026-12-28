@@ -7,213 +7,302 @@
 #include <string>
 #include <vector>
 
-struct Item { const char* name; int mult; int weight; Color color; };
-// Fair draw: weight = 450 / multiplier, so every item returns the same 450/463 (97.2%).
-static const Item items[8] = {
-    {"HOTDOG",10,45,{235,130,50,255}}, {"KEBAB",15,30,{190,80,40,255}},
-    {"CHICKEN",25,18,{225,150,110,255}}, {"STEAK",45,10,{220,70,90,255}},
-    {"TOMATO",5,90,{230,45,45,255}}, {"CORN",5,90,{240,190,20,255}},
-    {"LETTUCE",5,90,{60,170,70,255}}, {"CARROT",5,90,{245,110,20,255}}};
-static const int chips[5] = {10000,50000,100000,500000,1000000};
-static const char* chipText[5] = {"10K","50K","100K","500K","1M"};
-static const Color GOLDC = {245,200,90,255}, NAVY = {12,30,70,255};
+#include "rlgl.h"
+#include <atomic>
+#include <thread>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <arpa/inet.h>
+#include <android_native_app_glue.h>
+extern "C" struct android_app* GetAndroidApp(void);
 
+static const char* NAME[10] = {"Hotdog","Kebab","Chicken","Steak","Tomato","Corn","Lettuce","Carrot","Salad","Pizza"};
+static const float PAY[10] = {10,15,25,45,5,5,5,5,1.25f,4.37f};
+static const Vector2 POS[8] = {{724,615},{1047,745},{1176,1055},{1047,1378},{724,1500},{404,1378},{273,1055},{404,745}};
+static const int CHIP[5] = {10000,50000,100000,500000,1000000};
+static const Color GOLDC = {250,215,135,255};
+static Font font; static Texture2D ruby, icon[10];
 static std::random_device rd;
-static int draw() {
-    std::discrete_distribution<int> d({45,30,18,10,90,90,90,90});
-    return d(rd);
+static std::atomic<int> ping{-1};
+
+// Daily chances: published on the rules screen, the same for every player.
+static void odds(long long day, double w[8]) {
+    const double base[8] = {45,30,18,10,90,90,90,90};
+    std::mt19937 g((unsigned)day);
+    for (int i = 0; i < 8; i++) w[i] = base[i] * (0.975 + (g() % 26) / 1000.0);
+}
+static int draw(long long day) {
+    double w[8]; odds(day, w);
+    return std::discrete_distribution<int>(w, w + 8)(rd);
+}
+static void pinger() {
+    for (;;) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0), ms = -1;
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(443); inet_pton(AF_INET, "1.1.1.1", &a.sin_addr);
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        timespec s, e; clock_gettime(CLOCK_MONOTONIC, &s);
+        connect(fd, (sockaddr*)&a, sizeof a);
+        pollfd p{fd, POLLOUT, 0}; int err = 1; socklen_t n = sizeof err;
+        if (poll(&p, 1, 2000) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &n) == 0 && !err) {
+            clock_gettime(CLOCK_MONOTONIC, &e);
+            ms = (e.tv_sec - s.tv_sec) * 1000 + (e.tv_nsec - s.tv_nsec) / 1000000;
+        }
+        close(fd); ping = ms; sleep(3);
+    }
+}
+static void vibrate() {
+    android_app* app = GetAndroidApp();
+    JavaVM* vm = app->activity->vm; JNIEnv* env;
+    vm->AttachCurrentThread(&env, nullptr);
+    jclass ctx = env->FindClass("android/content/Context");
+    jstring name = env->NewStringUTF("vibrator");
+    jobject v = env->CallObjectMethod(app->activity->clazz, env->GetMethodID(ctx, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"), name);
+    if (v) { jclass c = env->GetObjectClass(v); env->CallVoidMethod(v, env->GetMethodID(c, "vibrate", "(J)V"), (jlong)40); env->DeleteLocalRef(c); env->DeleteLocalRef(v); }
+    env->DeleteLocalRef(name); env->DeleteLocalRef(ctx);
+    vm->DetachCurrentThread();
+}
+static Sound tone(float hz, float secs, float vol) {
+    int n = 22050 * secs;
+    std::vector<short> d(n);
+    for (int i = 0; i < n; i++) d[i] = 32000 * vol * sinf(2 * PI * hz * i / 22050) * (1 - (float)i / n);
+    Wave w = {(unsigned)n, 22050, 16, 1, d.data()};
+    return LoadSoundFromWave(w);
 }
 static std::string money(long long v) {
     if (v >= 1000000) return TextFormat("%.2fM", v / 1e6);
-    if (v >= 1000) return TextFormat("%.1fK", v / 1e3);
+    if (v >= 1000) return TextFormat("%.0fK", v / 1e3);
     return TextFormat("%lld", v);
 }
-static void center(const std::string& s, float x, float y, int size, Color c) {
-    int w = MeasureText(s.c_str(), size);
-    DrawText(s.c_str(), x - w / 2 + 2, y - size / 2 + 2, size, Fade(BLACK, .45f));
-    DrawText(s.c_str(), x - w / 2, y - size / 2, size, c);
+static void text(const std::string& s, float x, float y, float size, Color c = GOLDC) {
+    Vector2 m = MeasureTextEx(font, s.c_str(), size, 0);
+    DrawTextEx(font, s.c_str(), {x - m.x / 2 + 3, y - m.y / 2 + 3}, size, 0, Fade(BLACK, .5f));
+    DrawTextEx(font, s.c_str(), {x - m.x / 2, y - m.y / 2}, size, 0, c);
 }
-static void panel(Rectangle r, Color c) {
-    DrawRectangleRounded({r.x, r.y + 6, r.width, r.height}, .3f, 8, Fade(BLACK, .4f));
-    DrawRectangleRounded(r, .3f, 8, GOLDC);
-    DrawRectangleRounded({r.x + 3, r.y + 3, r.width - 6, r.height - 6}, .3f, 8, c);
+static void pic(Texture2D t, float x, float y, float size) {
+    DrawTexturePro(t, {0,0,(float)t.width,(float)t.height}, {x - size / 2, y - size / 2, size, size}, {0,0}, 0, WHITE);
 }
-static void orb(Vector2 p, float r, Color c, bool lit) {
-    DrawCircle(p.x + 4, p.y + 8, r + 5, Fade(BLACK, .4f));
-    DrawCircleV(p, r + 6, lit ? WHITE : GOLDC);
-    DrawCircleGradient(p.x, p.y, r, lit ? WHITE : ColorBrightness(c, .45f), ColorBrightness(c, -.35f));
-    DrawEllipse(p.x - r * .2f, p.y - r * .55f, r * .45f, r * .2f, Fade(WHITE, .5f));
+static void amount(const std::string& s, float x, float y, float size) {
+    float w = MeasureTextEx(font, s.c_str(), size, 0).x;
+    pic(ruby, x - w / 2 - size * .4f, y, size); text(s, x + size * .3f, y, size);
+}
+static void avatar(float x, float y, float r, Color c) {
+    DrawCircle(x, y, r + 6, GOLDC); DrawCircle(x, y, r, c);
+    DrawCircle(x, y - r * .22f, r * .34f, RAYWHITE);
+    DrawCircleSector({x, y + r * .75f}, r * .55f, 180, 360, 24, RAYWHITE);
 }
 
 int main() {
     SetConfigFlags(FLAG_FULLSCREEN_MODE | FLAG_MSAA_4X_HINT);
     InitWindow(0, 0, "Greedy Wheel");
     SetTargetFPS(60);
-    Texture2D logo = LoadTexture("logo.png");
+    InitAudioDevice();
+    auto tex = [](const char* f) { Texture2D t = LoadTexture(f); SetTextureFilter(t, TEXTURE_FILTER_BILINEAR); return t; };
+    Texture2D logo = tex("logo.png"), bg = tex("main.png"), winBg = tex("win.png"), setBg = tex("set.png");
+    ruby = tex("ruby.png");
+    for (int i = 0; i < 10; i++) icon[i] = tex(TextFormat("i%d.png", i));
+    font = LoadFontEx("font.ttf", 80, nullptr, 0); SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
+    Sound click = tone(880, .08f, .5f), winSound = tone(1320, .5f, .6f), tune[4] = {tone(262,.45f,.12f), tone(330,.45f,.12f), tone(392,.45f,.12f), tone(330,.45f,.12f)};
+    std::thread(pinger).detach();
 
-    long long balance = 100000;
-    char* saved = LoadFileText("balance.txt");
-    if (saved) { balance = TextToInteger(saved); UnloadFileText(saved); }
+    long long balance = 1000000, profit = 0, profitDay = 0;
+    int sfx = 1, music = 1, vib = 1;
+    if (char* f = LoadFileText("save2.txt")) {
+        sscanf(f, "%lld %lld %lld %d %d %d", &balance, &profit, &profitDay, &sfx, &music, &vib);
+        UnloadFileText(f);
+    }
     auto save = [&] {
-        std::string s = std::to_string(std::min(balance, 2000000000LL));
-        SaveFileText("balance.txt", (char*)s.c_str());
+        std::string s = TextFormat("%lld %lld %lld %d %d %d", balance, profit, profitDay, sfx, music, vib);
+        SaveFileText("save2.txt", (char*)s.c_str());
     };
 
-    long long mine[8] = {0}, last[8] = {0}, others[8] = {0};
-    long long round = -1, profit = 0, earned = 0, spent = 0;
-    int chip = 0, result = 0, settledResult = -1;
-    bool settled = false, showRank = false;
+    long long mine[10] = {0}, last[10] = {0}, others[8] = {0}, round = -1, earned = 0, spent = 0, bigWin = 0;
+    int chip = 0, result = 0, panel = 0, botPick[5], beat = 0; long long botBet[5];
+    bool settled = false, closed = false, again = false;
+    std::string bigName;
     std::vector<int> history;
-    for (int i = 0; i < 9; i++) history.push_back(draw());
     std::vector<std::pair<long long, std::string>> winners;
+    std::vector<std::string> report;
     std::map<std::string, long long> ranking;
-    const char* bots[5] = {"Bot Ali", "Bot Sara", "Bot Ravi", "Bot Noor", "Bot Zed"};
-    int botPick[5]; long long botBet[5];
+    for (int i = 0; i < 8; i++) history.push_back(draw(time(nullptr) / 86400));
+
+    auto repeat = [&] {
+        long long need = 0, placed = 0;
+        for (int i = 0; i < 10; i++) { need += last[i]; placed += mine[i]; }
+        if (!placed && need && balance >= need) { for (int i = 0; i < 10; i++) mine[i] = last[i]; balance -= need; save(); }
+    };
 
     while (!WindowShouldClose()) {
-        // Rounds follow the clock: 20s betting, 5s spin, 5s result.
-        long long now = time(nullptr);
-        long long id = now / 30;
+        long long now = time(nullptr), id = now / 30, day = now / 86400;
         int t = now % 30;
+        if (day != profitDay) { profitDay = day; profit = 0; }
         if (id != round) {
-            if (round >= 0 && !settled) for (int i = 0; i < 8; i++) balance += mine[i];  // refund if app slept
-            round = id; settled = false; result = draw(); winners.clear();
-            for (int i = 0; i < 8; i++) { mine[i] = 0; others[i] = 0; }
-            for (int b = 0; b < 5; b++) {
-                botPick[b] = draw(); botBet[b] = chips[GetRandomValue(0, 2)];
-                others[botPick[b]] += botBet[b];
-            }
-            if (balance < chips[0]) balance = 100000;  // free coins
+            if (round >= 0 && !settled) for (int i = 0; i < 10; i++) balance += mine[i];
+            round = id; settled = closed = false; result = draw(day);
+            for (int i = 0; i < 10; i++) mine[i] = 0;
+            for (int i = 0; i < 8; i++) others[i] = 0;
+            for (int b = 0; b < 5; b++) { botPick[b] = draw(day); botBet[b] = CHIP[GetRandomValue(0, 2)]; others[botPick[b]] += botBet[b]; }
+            if (balance < CHIP[0]) balance = 1000000;
+            if (again) { again = false; repeat(); }
+            if (panel == 1) panel = 0;
             save();
         }
+        int group = result < 4 ? 9 : 8;
         if (t >= 25 && !settled) {
-            settled = true; earned = 0; spent = 0;
-            for (int i = 0; i < 8; i++) spent += mine[i];
-            earned = mine[result] * items[result].mult;
-            balance += earned; profit += earned - spent; save();
-            if (earned > 0) winners.push_back({earned, "YOU"});
-            for (int b = 0; b < 5; b++)
-                if (botPick[b] == result) winners.push_back({botBet[b] * items[result].mult, bots[b]});
+            settled = true; earned = spent = 0; winners.clear();
+            for (int i = 0; i < 10; i++) spent += mine[i];
+            earned = mine[result] * (long long)PAY[result] + (long long)llround(mine[group] * (double)PAY[group]);
+            balance += earned; profit += earned - spent;
+            if (spent) { std::copy(mine, mine + 10, last); report.insert(report.begin(), TextFormat("Round %lld: bet %lld, won %lld", id % 10000, spent, earned)); if (report.size() > 12) report.pop_back(); }
+            if (earned) winners.push_back({earned, "Player"});
+            for (int b = 0; b < 5; b++) if (botPick[b] == result) winners.push_back({botBet[b] * (long long)PAY[result], TextFormat("Bot %d", b + 1)});
             std::sort(winners.rbegin(), winners.rend());
             for (auto& w : winners) ranking[w.second] += w.first;
-            history.insert(history.begin(), result); history.resize(9);
+            if (!winners.empty()) { bigWin = winners[0].first; bigName = winners[0].second; }
+            history.insert(history.begin(), result); history.resize(8);
+            if (sfx && earned) PlaySound(winSound);
+            if (vib && earned) vibrate();
+            if (panel == 0) panel = 1;
+            save();
         }
+        if (music && GetTime() * 2 > beat) { beat = GetTime() * 2 + 1; PlaySound(tune[beat % 4]); }
 
         float sw = GetScreenWidth(), sh = GetScreenHeight();
-        float z = std::min(sw / 720.f, sh / 1280.f);
-        Camera2D cam = {{(sw - 720 * z) / 2, (sh - 1280 * z) / 2}, {0, 0}, 0, z};
-        Vector2 m = GetScreenToWorld2D(GetMousePosition(), cam);
+        // stretch to fill the whole screen
+        Camera2D cam = {{0,0},{0,0},0,1};
+        float kx = sw / 1449.f, ky = sh / 2576.f;
+        Vector2 m = {GetMousePosition().x / kx, GetMousePosition().y / ky};
         bool tap = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
-        auto hit = [&](Rectangle r) { return tap && CheckCollisionPointRec(m, r); };
-
+        auto hit = [&](float x, float y, float w, float h) {
+            bool h_ = tap && CheckCollisionPointRec(m, {x - w / 2, y - h / 2, w, h});
+            if (h_) { tap = false; if (sfx) PlaySound(click); if (vib) vibrate(); }
+            return h_;
+        };
         BeginDrawing();
-        ClearBackground(NAVY);
-        DrawRectangleGradientV(0, 0, sw, sh, {25,65,135,255}, {6,12,35,255});
+        ClearBackground(BLACK);
         BeginMode2D(cam);
-        float clock = GetTime();
-        if (clock < 2.5f) {
-            DrawTexturePro(logo, {0,0,(float)logo.width,(float)logo.height}, {0,240,720,720}, {0,0}, 0, WHITE);
-            DrawRectangleRounded({110,1040,500,26}, 1, 8, BLACK);
-            DrawRectangleRounded({110,1040,500 * clock / 2.5f,26}, 1, 8, SKYBLUE);
-            EndMode2D(); EndDrawing(); continue;
-        }
-        for (int i = 0; i < 24; i++) {
-            float a = i * 15 + clock * 4;
-            DrawCircleSector({360,500}, 700, a, a + 6, 4, Fade(SKYBLUE, .05f));
-        }
-        center("GREEDY WHEEL", 360, 55, 58, GOLDC);
-        center(TextFormat("Round %lld", id % 10000), 130, 120, 28, WHITE);
-        Rectangle trophy = {540,95,150,55};
-        panel(trophy, NAVY); center("RANK", 615, 122, 28, GOLDC);
-
-        Vector2 hub = {360,500};
-        DrawLineEx(hub, {230,830}, 22, GOLDC); DrawLineEx(hub, {490,830}, 22, GOLDC);
-        DrawRing(hub, 262, 274, 0, 360, 64, GOLDC);
-        int spin = (int)((t - 20 + fmodf(clock, 1)) * 10);
-        if (t >= 20 && t < 25) {  // slows down and stops on the result
-            float e = std::min(1.f, (t - 20 + (float)fmod(GetTime(), 1.0)) / 4.5f);
-            spin = (int)((1 - (1 - e) * (1 - e)) * (32 + result));
-        }
-        for (int i = 0; i < 8; i++) {
-            float a = (i * 45 - 90) * DEG2RAD;
-            Vector2 p = {hub.x + 268 * cosf(a), hub.y + 268 * sinf(a)};
-            DrawLineEx(hub, p, 10, SKYBLUE);
-            bool lit = (t >= 20 && t < 25 && spin % 8 == i) || (t >= 25 && result == i);
-            orb(p, 72, items[i].color, lit);
-            if (t >= 20 && !lit) DrawCircleV(p, 72, Fade(BLACK, .55f));
-            if (t < 20 && (int)(clock * 3) % 8 == i) DrawRing(p, 80, 88, 0, 360, 40, WHITE);
-            Color ink = lit ? NAVY : WHITE;
-            center(items[i].name, p.x, p.y - 30, 20, ink);
-            center(TextFormat("%dX", items[i].mult), p.x, p.y, 34, ink);
-            center(TextFormat("%.1f%%", items[i].weight * 100.f / 463), p.x, p.y + 28, 18, ink);
-            center("T " + money(others[i] + mine[i]), p.x, p.y + 50, 18, ink);
-            if (mine[i]) center("You " + money(mine[i]), p.x, p.y - 56, 20, YELLOW);
-            if (t < 20 && !showRank && tap && CheckCollisionPointCircle(m, p, 80) && balance >= chips[chip]) {
-                mine[i] += chips[chip]; balance -= chips[chip]; save();
+        rlPushMatrix(); rlScalef(kx, ky, 1);
+        if (GetTime() < 2.5) {
+            DrawRectangle(0, 0, 1449, 2576, {12,30,70,255});
+            pic(logo, 724, 1100, 1449);
+            DrawRectangleRounded({224,2100,1000 * (float)GetTime() / 2.5f,50}, 1, 8, SKYBLUE);
+        } else if (panel == 2) {  // settings
+            DrawTexture(setBg, 0, 0, WHITE);
+            text(TextFormat("Round: %lld", id % 10000), 724, 122, 46);
+            amount(TextFormat("%lld", balance), 965, 1658, 54);
+            int* sw3[3] = {&sfx, &music, &vib};
+            for (int i = 0; i < 3; i++) {
+                float y = 972 + i * 144;
+                if (!*sw3[i]) { DrawRectangleRounded({982,y - 36,172,72}, 1, 8, {70,80,110,255}); DrawCircle(1018, y, 29, RAYWHITE); text("OFF", 1100, y, 38, WHITE); }
+                if (hit(1068, y, 180, 90)) { *sw3[i] ^= 1; save(); }
+            }
+            DrawRectangleRounded({360,1760,730,220}, .2f, 8, GOLDC);
+            DrawRectangleRounded({368,1768,714,204}, .2f, 8, {16,45,95,255});
+            text("$1", 724, 1825, 80, WHITE); amount("1,000,000 Ruby", 724, 1920, 62);
+            if (hit(1008, 1402, 300, 80)) panel = 3;
+            if (hit(1238, 700, 110, 110) || hit(485, 2115, 420, 120)) panel = 0;
+        } else {
+            DrawTexture(bg, 0, 0, WHITE);
+            text(TextFormat("Round: %lld", id % 10000), 396, 410, 46);
+            int ms = ping;
+            text(ms < 0 ? "--" : TextFormat("%dms", ms), 1112, 410, 40, GREEN);
+            long long total = 0, my = 0;
+            for (int i = 0; i < 10; i++) my += mine[i];
+            float e = std::max(0.f, std::min(1.f, (t - 20 + (float)fmod(GetTime(), 1.0)) / 4.6f));
+            int spin = (int)((1 - (1 - e) * (1 - e)) * (32 + result));
+            for (int i = 0; i < 8; i++) {
+                Vector2 p = POS[i];
+                bool lit = t >= 25 ? result == i : t >= 20 && spin % 8 == i;
+                if (t >= 20 && !lit) DrawCircle(p.x, p.y, 108, Fade(BLACK, .55f));
+                if (lit) DrawRing(p, 108, 124, 0, 360, 64, WHITE);
+                if (t < 20 && (int)(GetTime() * 3) % 8 == i) DrawRing(p, 108, 118, 0, 360, 64, SKYBLUE);
+                total += others[i] + mine[i];
+                Vector2 q = i == 0 ? Vector2{724,731} : i == 1 ? Vector2{1047,858} : i == 2 ? Vector2{1176,1173} : i == 3 ? Vector2{1046,1495} : i == 4 ? Vector2{724,1617} : i == 5 ? Vector2{404,1495} : i == 6 ? Vector2{273,1173} : Vector2{404,858};
+                text("Total: " + money(others[i] + mine[i]), q.x, q.y, 34);
+                if (mine[i]) text("You: " + money(mine[i]), p.x, p.y - 110, 34, YELLOW);
+            }
+            total += mine[8] + mine[9];
+            if (mine[8]) text("You: " + money(mine[8]), 328, 1650, 34, YELLOW);
+            if (mine[9]) text("You: " + money(mine[9]), 1118, 1650, 34, YELLOW);
+            if (t < 20 || t >= 25) {
+                DrawCircle(724, 1050, 112, {60,15,60,255});
+                text(t < 20 ? TextFormat("%d", 20 - t) : NAME[result], 724, 1020, t < 20 ? 110 : 48);
+                text(t < 20 ? "Select Time" : "WIN", 724, 1100, 32);
+            } else { DrawCircle(724, 1005, 55, {60,15,60,255}); text(TextFormat("%d", 25 - t), 724, 1005, 110); }
+            int left = 86400 - now % 86400;
+            text(TextFormat("%02d:%02d:%02d", left / 3600, left / 60 % 60, left % 60), 724, 1848, 32, WHITE);
+            text(TextFormat("%lld", total), 625, 1930, 40);
+            text(TextFormat("%lld", my), 838, 1930, 40);
+            pic(ruby, 213, 2057, 90);
+            text(TextFormat("%lld", balance), 420, 2078, 48);
+            text(TextFormat("%lld", profit), 780, 2078, 48);
+            DrawRing({256.f + chip * 234, 2250}, 100, 114, 0, 360, 64, WHITE);
+            for (int i = 0; i < 8; i++) pic(icon[history[i]], 1240 - i * 128.f, 2425, 90);
+            if (bigWin) { avatar(395, 2538, 24, {60,110,190,255}); text("Big Winner  |  " + bigName + "  |  " + money(bigWin), 770, 2538, 38); }
+            if (panel == 0) {
+                if (hit(192, 408, 120, 120)) break;
+                if (hit(192, 551, 120, 120)) panel = 2;
+                if (hit(1258, 408, 120, 120) || hit(1258, 548, 120, 120)) panel = 3;
+                if (hit(1258, 690, 120, 120)) panel = 4;
+                if (hit(1258, 833, 120, 120)) panel = 5;
+                for (int i = 0; i < 5; i++) if (hit(256 + i * 234.f, 2250, 200, 200)) chip = i;
+                for (int i = 0; i < 10; i++) {
+                    Vector2 p = i < 8 ? POS[i] : Vector2{i == 8 ? 328.f : 1118.f, 1795};
+                    if (t < 20 && hit(p.x, p.y, i < 8 ? 220 : 360, i < 8 ? 220 : 320) && balance >= CHIP[chip]) { mine[i] += CHIP[chip]; balance -= CHIP[chip]; save(); }
+                }
+                if (t < 20 && hit(1152, 2058, 280, 110)) repeat();
+            }
+            if (panel == 1 && !closed && t >= 25) {
+                DrawTexture(winBg, 0, 0, WHITE);
+                text(TextFormat("Round: %04lld", id % 10000), 372, 377, 46);
+                text(TextFormat("Round %04lld's Result:", id % 10000), 724, 1038, 44);
+                pic(icon[result], 380, 1036, 100); pic(icon[group], 1070, 1036, 110);
+                text("This Round Earnings:", 724, 1165, 44);
+                amount(TextFormat("%lld", earned), 724, 1270, 120);
+                amount("This Round Bets: " + std::to_string(spent), 724, 1413, 50);
+                int n = std::min((int)winners.size(), 3);
+                const float X[3] = {724,465,982}, Y[3] = {1700,1745,1765};
+                const Color C[3] = {{205,155,50,255},{140,150,175,255},{160,95,60,255}};
+                for (int i = 0; i < n; i++) {
+                    avatar(X[i], Y[i], 70, C[i]); text(TextFormat("%d", i + 1), X[i], Y[i] + 75, 46, WHITE);
+                    text(winners[i].second, X[i], Y[i] + 135, 42, WHITE);
+                    DrawRectangleRounded({X[i] - 120, Y[i] + 170, 240, 2030 - Y[i] - 170}, .3f, 8, C[i]);
+                    amount(money(winners[i].first), X[i], (Y[i] + 2200) / 2, 46);
+                }
+                if (hit(525, 2240, 330, 120)) closed = true;
+                if (hit(960, 2240, 310, 120)) { again = true; closed = true; }
+                if (closed) panel = 0;
+            } else if (panel == 1) panel = 0;
+            if (panel >= 3) {
+                DrawRectangle(0, 0, 1449, 2576, Fade({5,15,40,255}, .96f));
+                std::vector<std::string> L;
+                if (panel == 3) {
+                    double w[8], sum = 0; odds(day, w); for (double v : w) sum += v;
+                    L = {"HOW TO PLAY","Zeb Voice - Greedy Wheel","Official game, verified by Zeb Voice","1. Pick a chip","2. Tap a food, Salad or Pizza to bet","3. You have 20 seconds to bet","4. The wheel spins for 5 seconds","5. Match the result to win","Repeat: place your last bet again","Today's chances:"};
+                    for (int i = 0; i < 8; i++) L.push_back(TextFormat("%s pays x%.0f   %.1f%%", NAME[i], PAY[i], w[i] * 100 / sum));
+                    L.push_back("Salad (all vegetables) pays x1.25"); L.push_back("Pizza (all meats) pays x4.37");
+                    L.push_back("Ruby is a Zeb Voice reward."); L.push_back("Use it to play Greedy Wheel"); L.push_back("in the Zeb Voice app.");
+                } else if (panel == 4) {
+                    L = {"MY REPORT"};
+                    if (report.empty()) L.push_back("No bets yet");
+                    for (auto& r : report) L.push_back(r);
+                } else {
+                    L = {"PLAYERS"};
+                    std::vector<std::pair<long long, std::string>> list;
+                    for (auto& kv : ranking) list.push_back({kv.second, kv.first});
+                    std::sort(list.rbegin(), list.rend());
+                    for (auto& r : list) L.push_back(r.second + "   " + money(r.first));
+                }
+                for (size_t i = 0; i < L.size(); i++) text(L[i], 724, 300 + i * 90.f, i ? 48 : 76, i ? WHITE : GOLDC);
+                text("X", 1330, 150, 90);
+                if (tap) panel = 0;
             }
         }
-        orb(hub, 92, {220,60,70,255}, false);
-        center(t < 20 ? TextFormat("%ds", 20 - t) : t < 25 ? TextFormat("%d", 25 - t) : "WIN", 360, 488, 56, WHITE);
-        center(t < 20 ? "Select Time" : t < 25 ? "Spinning" : items[result].name, 360, 535, 22, WHITE);
-
-        for (int i = 0; i < 5; i++) {
-            Rectangle r = {20 + i * 138.f, 865, 126, 70};
-            panel(r, i == chip ? Color{200,40,60,255} : NAVY);
-            center(chipText[i], r.x + 63, r.y + 35, 30, GOLDC);
-            if (hit(r) && !showRank) chip = i;
-        }
-        panel({20,960,260,90}, NAVY); center("Balance", 150, 985, 24, WHITE); center(money(balance), 150, 1022, 32, GOLDC);
-        panel({295,960,260,90}, NAVY); center("Profit", 425, 985, 24, WHITE);
-        center((profit < 0 ? "-" : "") + money(std::llabs(profit)), 425, 1022, 32, GOLDC);
-        Rectangle rep = {570,960,130,90};
-        panel(rep, {40,130,90,255}); center("Repeat", 635, 1005, 28, WHITE);
-        long long need = 0, placed = 0;
-        for (int i = 0; i < 8; i++) { need += last[i]; placed += mine[i]; }
-        if (hit(rep) && !showRank && t < 20 && !placed && need && balance >= need) {
-            for (int i = 0; i < 8; i++) mine[i] = last[i];
-            balance -= need; save();
-        }
-        if (t >= 20) { long long s = 0; for (auto v : mine) s += v; if (s) std::copy(mine, mine + 8, last); }
-
-        center("RESULTS", 360, 1085, 26, WHITE);
-        for (int i = 0; i < 9; i++) {
-            Vector2 p = {48 + i * 78.f, 1140};
-            orb(p, 29, items[history[i]].color, false);
-            center(std::string(items[history[i]].name).substr(0, 3), p.x, p.y, 18, WHITE);
-        }
-        center("Free play coins - no cash value", 360, 1230, 22, LIGHTGRAY);
-
-        if (t >= 25 && settled && !showRank) {
-            panel({30,660,660,560}, {40,140,210,255});
-            orb({360,725}, 45, items[result].color, false);
-            center(TextFormat("Round %lld: %s  %dX", id % 10000, items[result].name, items[result].mult), 360, 800, 32, WHITE);
-            center("Your bet: " + money(spent), 360, 855, 32, WHITE);
-            center("Your earnings: " + money(earned), 360, 900, 32, GOLDC);
-            long long total = 0; for (int i = 0; i < 8; i++) total += others[i] + mine[i];
-            center("Total bets: " + money(total), 360, 945, 28, WHITE);
-            for (size_t i = 0; i < winners.size() && i < 3; i++) {
-                float x = 360 + ((int)i - ((int)std::min(winners.size(), (size_t)3) - 1) / 2.f) * 200;
-                orb({x,1050}, 40, GOLDC, false);
-                center(TextFormat("%d", (int)i + 1), x, 1050, 34, NAVY);
-                center(winners[i].second, x, 1120, 26, WHITE);
-                center(money(winners[i].first), x, 1155, 26, GOLDC);
-            }
-        }
-        if (showRank) {
-            panel({40,220,640,800}, {10,110,200,255});
-            center("Session Revenue Rank", 360, 270, 36, WHITE);
-            std::vector<std::pair<long long, std::string>> list;
-            for (auto& kv : ranking) list.push_back({kv.second, kv.first});
-            std::sort(list.rbegin(), list.rend());
-            for (size_t i = 0; i < list.size() && i < 6; i++)
-                center(TextFormat("%d.  %s   %s", (int)i + 1, list[i].second.c_str(), money(list[i].first).c_str()), 360, 360 + i * 90, 32, WHITE);
-            center("Tap to close", 360, 970, 26, GOLDC);
-            if (tap) showRank = false;
-        } else if (hit(trophy)) showRank = true;
+        rlPopMatrix();
         EndMode2D();
         EndDrawing();
     }
-    UnloadTexture(logo);
+    CloseAudioDevice();
     CloseWindow();
     return 0;
 }
