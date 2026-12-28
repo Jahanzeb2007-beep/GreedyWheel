@@ -1,5 +1,6 @@
 #include "raylib.h"
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <ctime>
 #include <map>
@@ -122,23 +123,74 @@ static void tick(float x, float y) {
     DrawLineEx({x - 14, y}, {x - 3, y + 11}, 8, WHITE); DrawLineEx({x - 5, y + 11}, {x + 15, y - 10}, 8, WHITE);
 }
 
+// Blue backdrop with slow twinkles: fills whatever the 9:16 artwork does not cover.
+static void backdrop(float sw, float sh) {
+    DrawRectangleGradientV(0, 0, sw, sh / 2 + 1, {13,32,66,255}, {24,66,128,255});
+    DrawRectangleGradientV(0, sh / 2, sw, sh / 2 + 1, {24,66,128,255}, {10,24,52,255});
+    for (int i = 0; i < 46; i++) {
+        float a = .5f + .5f * sinf(GetTime() * (1.2f + i % 5 * .35f) + i * 1.7f);
+        float x = fmodf(i * 137.5f, 1000) / 1000 * sw, y = fmodf(i * 311.7f, 997) / 997 * sh;
+        DrawCircle(x, y, sw / 420 + sw / 260 * a, Fade(GOLDC, .15f + .55f * a));
+    }
+}
+static void sparkle(float x, float y, float r, float a) {
+    Color c = Fade(WHITE, a);
+    DrawEllipse(x, y, r, r * .16f, c); DrawEllipse(x, y, r * .16f, r, c);
+}
+// Splash art with a gold-framed progress bar, k goes from 0 to 1.
+static void loadingScreen(Texture2D art, float sw, float sh, float k) {
+    float c = std::max(sw / 1449.f, sh / 3220.f), t = GetTime();
+    ClearBackground({10,26,69,255});
+    rlPushMatrix(); rlTranslatef((sw - 1449 * c) / 2, (sh - 3220 * c) / 2, 0); rlScalef(c, c, 1);
+    DrawTexture(art, 0, 0, WHITE);
+    DrawCircleGradient(724, 1330, 620, Fade(SKYBLUE, .08f + .08f * sinf(t * 3)), Fade(SKYBLUE, 0));
+    for (int i = 0; i < 18; i++) {
+        float a = std::max(0.f, sinf(t * 2.5f + i * 2.1f)), g = i * .349f + t * .15f;
+        sparkle(724 + cosf(g) * (470 + i % 3 * 60), 1330 + sinf(g) * (470 + i % 4 * 45), 18 + 18 * a, a);
+    }
+    text(TextFormat("Loading... %d%%", (int)(k * 100)), 724, 2360, 82);
+    DrawRectangleRounded({214,2432,1020,96}, 1, 16, {190,140,60,255});
+    DrawRectangleRounded({222,2440,1004,80}, 1, 16, GOLDC);
+    DrawRectangleRounded({234,2452,980,56}, 1, 16, {8,20,50,255});
+    float w = std::max(56.f, 980 * k);
+    DrawRectangleRounded({234,2452,w,56}, 1, 16, {30,140,245,255});
+    DrawRectangleRounded({250,2458,w - 32,18}, 1, 8, Fade(WHITE, .35f));
+    float shine = 250 + fmodf(t * 520, std::max(1.f, w - 60));
+    DrawCircleGradient(shine, 2480, 30, Fade(WHITE, .7f), Fade(WHITE, 0));
+    DrawCircleGradient(214 + w, 2480, 70, WHITE, Fade(SKYBLUE, 0));
+    sparkle(214 + w, 2480, 60, .9f);
+    for (int i = 0; i < 2; i++) {
+        float x = i ? 1248.f : 200.f;
+        DrawPoly({x, 2480}, 4, 46, 0, GOLDC); DrawPoly({x, 2480}, 4, 24, 0, {40,160,250,255});
+    }
+    for (int i = 0; i < 2; i++) { DrawPoly({724, i ? 2532.f : 2428.f}, 4, 28, 0, GOLDC); DrawPoly({724, i ? 2532.f : 2428.f}, 4, 13, 0, {40,160,250,255}); }
+    rlPopMatrix();
+}
+
 int main() {
     SetConfigFlags(FLAG_FULLSCREEN_MODE | FLAG_MSAA_4X_HINT);
     InitWindow(0, 0, "Greedy Wheel");
     SetTargetFPS(60);
-    InitAudioDevice();
     auto tex = [](const char* f) { Texture2D t = LoadTexture(f); SetTextureFilter(t, TEXTURE_FILTER_BILINEAR); return t; };
-    Texture2D load = tex("loading.png"), bg = tex("main.png"), winBg = tex("win.png"), setBg = tex("set.png"), dp{};
-    ruby = tex("ruby.png");
-    for (int i = 0; i < 10; i++) icon[i] = tex(TextFormat("i%d.png", i));
+    // show the loading screen first, then load everything else one item per frame
+    Texture2D load = tex("loading.png"), bg{}, winBg{}, setBg{}, dp{};
     font = LoadFontEx("font.ttf", 96, nullptr, 0); SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
-    Sound click = synth({1047,1568}, .04f, .15f, .7f), blip = synth({880}, 0, .09f, .6f),
-          winSound = synth({523,659,784,1047,1319,1568}, .11f, .9f, .6f), loseSound = synth({392,330}, .18f, .5f, .5f),
-          song = synth({262,330,392,523,392,330,220,262,330,440,330,262,175,220,262,349,262,220,196,247,294,392,294,247}, .3f, .7f, .22f);
+    BeginDrawing(); loadingScreen(load, GetScreenWidth(), GetScreenHeight(), 0); EndDrawing();
+    Sound click{}, blip{}, winSound{}, loseSound{}, song{};
     std::thread(pinger).detach();
     std::string uid = hostExtra("userId"), uname = hostExtra("userName"), dpPath = hostExtra("dpPath");
     if (uname.empty()) uname = "Player";
-    if (!dpPath.empty()) dp = tex(dpPath.c_str());
+    std::vector<std::function<void()>> steps = {
+        [&] { bg = tex("main.png"); }, [&] { winBg = tex("win.png"); }, [&] { setBg = tex("set.png"); },
+        [&] { ruby = tex("ruby.png"); if (!dpPath.empty()) dp = tex(dpPath.c_str()); },
+        [&] { for (int i = 0; i < 10; i++) icon[i] = tex(TextFormat("i%d.png", i)); },
+        [&] { InitAudioDevice(); click = synth({1047,1568}, .04f, .15f, .7f); blip = synth({880}, 0, .09f, .6f); },
+        [&] { winSound = synth({523,659,784,1047,1319,1568}, .11f, .9f, .6f); loseSound = synth({392,330}, .18f, .5f, .5f); },
+        [&] { song = synth({262,330,392,523,392,330,220,262,330,440,330,262,175,220,262,349,262,220,196,247,294,392,294,247}, .3f, .7f, .22f); },
+    };
+    size_t done = 0;
+    double started = GetTime(), openedAt = 0, tapAt = -9;
+    Vector2 tapPos{};
 
     long long balance = 1000000, profit = 0, profitDay = 0, myId = 0;
     int sfx = 1, music = 1, vib = 1;
@@ -205,8 +257,16 @@ int main() {
             if (spent && panel == 0) { panel = 1; popAt = GetTime(); play(earned ? winSound : loseSound); if (vib) vibrate(); }
             save();
         }
-        if (music && !IsSoundPlaying(song)) PlaySound(song);
-        if (!music && IsSoundPlaying(song)) StopSound(song);
+        float k = 1;
+        if (!openedAt) {
+            if (done < steps.size()) steps[done++]();
+            k = std::min((float)done / steps.size(), (float)(GetTime() - started) / 3.f);
+            if (k >= 1) openedAt = GetTime();
+        }
+        if (openedAt) {
+            if (music && !IsSoundPlaying(song)) PlaySound(song);
+            if (!music && IsSoundPlaying(song)) StopSound(song);
+        }
 
         float sw = GetScreenWidth(), sh = GetScreenHeight();
         float s = std::min(sw / 1449.f, sh / 2576.f), ox = (sw - 1449 * s) / 2, oy = (sh - 2576 * s) / 2;
@@ -218,20 +278,12 @@ int main() {
             return yes;
         };
         BeginDrawing();
-        ClearBackground({8,18,45,255});
-        float time_ = GetTime();
-        Texture2D back = time_ < 3 ? load : panel == 2 ? setBg : panel == 1 ? winBg : bg;
-        // full screen without stretching: a dimmed copy covers the edges
-        float cover = std::max(sw / back.width, sh / back.height);
-        DrawTextureEx(back, {(sw - back.width * cover) / 2, (sh - back.height * cover) / 2}, 0, cover, time_ < 3 ? WHITE : Color{90,100,130,255});
+        if (!openedAt) { loadingScreen(load, sw, sh, k); EndDrawing(); continue; }
+        if (tap) { tapAt = GetTime(); tapPos = GetMousePosition(); }
+        // plain blue around the artwork, never a second copy of it
+        backdrop(sw, sh);
         rlPushMatrix(); rlTranslatef(ox, oy, 0); rlScalef(s, s, 1);
-        if (time_ < 3) {
-            float k = time_ / 3, y = std::min(2350.f, (sh - oy) / s - 330);
-            text(TextFormat("Loading... %d%%", (int)(k * 100)), 724, y, 76);
-            card({230,y + 90,990,54}, {50,20,50,255}, {35,12,40,255});
-            DrawRectangleGradientH(236, y + 96, 978 * k, 42, {190,20,40,255}, {255,205,60,255});
-            DrawCircleGradient(236 + 978 * k, y + 117, 55, WHITE, Fade(GOLDC, 0));
-        } else if (panel == 2) {
+        if (panel == 2) {
             DrawTexture(setBg, 0, 0, WHITE);
             text(TextFormat("Round: %lld", id % 10000), 724, 122, 46);
             DrawRectangle(1140, 92, 235, 100, {18,42,88,255});
@@ -278,6 +330,15 @@ int main() {
             DrawCircleGradient(724, 1050, 138, {110,30,90,255}, {45,10,55,255});
             DrawRing({724,1050}, 134, 146, 0, 360, 64, GOLDC);
             float pulse = 1 + .07f * sinf(GetTime() * 6);
+            for (int i = 0; i < 12; i++) {
+                float g = i * PI / 6 + GetTime() * (t >= 20 && t < 25 ? 3.f : .6f);
+                sparkle(724 + cosf(g) * 185, 1050 + sinf(g) * 185, 20, .35f + .3f * sinf(GetTime() * 4 + i));
+            }
+            for (int i = 0; i < 14; i++) {
+                float a = std::max(0.f, sinf(GetTime() * 1.8f + i * 2.3f));
+                sparkle(150 + (i * 389) % 1150, 620 + (i * 571) % 1000, 14 + 16 * a, a * .8f);
+            }
+            sparkle(1045 + fmodf(GetTime() * 140, 420), 2010, 26, fmodf(GetTime() * 140, 420) < 220 ? .9f : 0);
             text(t < 20 ? TextFormat("%d", 20 - t) : t < 25 ? TextFormat("%d", 25 - t) : NAME[result], 724, 1025, (t < 25 ? 120 : 50) * pulse);
             text(t < 20 ? "Select Time" : t < 25 ? "The Result is Coming" : "WIN", 724, 1112, t >= 20 && t < 25 ? 22 : 32, WHITE);
             int left = 86400 - now % 86400;
@@ -378,6 +439,15 @@ int main() {
             }
         }
         rlPopMatrix();
+        if (oy > 1) {
+            int f = 36 * s;
+            DrawRectangleGradientV(0, oy - 1, sw, f, {14,36,74,255}, {14,36,74,0});
+            DrawRectangleGradientV(0, sh - oy - f + 1, sw, f, {12,30,62,0}, {12,30,62,255});
+        }
+        float ta = (GetTime() - tapAt) / .45f;
+        if (ta < 1) DrawRing(tapPos, sw * .09f * ta, sw * .09f * ta + 4, 0, 360, 48, Fade(GOLDC, 1 - ta));
+        float fade = 1 - (GetTime() - openedAt) / .5f;
+        if (fade > 0) DrawRectangle(0, 0, sw, sh, Fade({10,26,69,255}, fade));
         EndDrawing();
     }
     CloseAudioDevice();
